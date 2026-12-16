@@ -10,29 +10,41 @@ export class SettlementProcessor {
 
   async handleCallback(
     callback: ProviderCallback,
-    _options: SettlementOptions = {}
+    options: SettlementOptions = {}
   ): Promise<SettlementResult> {
     const transaction = await this.repository.findById(callback.transactionId);
 
     if (callback.status === "timeout") {
-      transaction.status = "failed";
-      await this.repository.save(transaction);
       return this.toResult(transaction);
     }
 
-    if (callback.status === "success") {
-      transaction.status = "successful";
-      transaction.providerReference = callback.providerReference;
-      transaction.merchantCreditedMinor += transaction.amountMinor;
-      transaction.processedProviderEventIds.add(callback.providerEventId);
-      this.providerClient.acknowledge(callback.providerEventId);
-      await this.repository.save(transaction);
+    // Idempotency
+    if (transaction.processedProviderEventIds.has(callback.providerEventId)) {
+      await this.providerClient.acknowledge(callback.providerEventId);
       return this.toResult(transaction);
     }
 
-    transaction.status = "failed";
+    const isSuccess = callback.status === "success";
+    const overrideAllowed = options.allowReconciliationOverride === true;
+
+    const ignore =
+      transaction.status === "successful" ||
+      (transaction.status === "failed" && isSuccess && !overrideAllowed);
+
+    if (!ignore) {
+      if (isSuccess) {
+        transaction.status = "successful";
+        transaction.providerReference = callback.providerReference;
+        transaction.merchantCreditedMinor += transaction.amountMinor;
+      } else {
+        transaction.status = "failed";
+      }
+    }
+
     transaction.processedProviderEventIds.add(callback.providerEventId);
     await this.repository.save(transaction);
+    await this.providerClient.acknowledge(callback.providerEventId);
+
     return this.toResult(transaction);
   }
 
@@ -44,7 +56,7 @@ export class SettlementProcessor {
     return {
       transactionId: transaction.id,
       status: transaction.status,
-      merchantCreditedMinor: transaction.merchantCreditedMinor
+      merchantCreditedMinor: transaction.merchantCreditedMinor,
     };
   }
 }
